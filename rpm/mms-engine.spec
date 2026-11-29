@@ -6,8 +6,6 @@ License:  GPLv2
 URL:      https://github.com/sailfishos/mms-engine
 Source0:  %{name}-%{version}.tar.bz2
 
-%define glib_version 2.32
-%define libsoup_version 2.38
 %define libwspcodec_version 2.2.3
 %define libgofono_version 2.0.0
 %define libgofonoext_version 1.0.4
@@ -15,12 +13,36 @@ Source0:  %{name}-%{version}.tar.bz2
 %define libdbusaccess_version 1.0.10
 %define libdbuslog_version 1.0.19
 
+# Choose the default keeping in mind that libsoup3 appeared in Sailfish OS 4.6
+%if 0%{!?libsoup_flavor:1}%{?sailfishos_version:1} == 011
+%if 0%{?sailfishos_version} < 040600
+%define libsoup_flavor 2
+%endif
+%endif
+%{!?libsoup_flavor:%define libsoup_flavor 3}
+
+# The minimum glib requirement depends on the libsoup flavor
+%if 0%{?libsoup_flavor} > 2
+%define libsoup 3
+%define libsoup_version 3.4
+%define min_glib_version GLIB_VERSION_2_70
+%define glib_version 2.70
+Requires: libsoup3 >= %{libsoup_version}
+BuildRequires: pkgconfig(libsoup-3.0) >= %{libsoup_version}
+%else
+%define libsoup 2
+%define libsoup_version 2.38
+%define min_glib_version GLIB_VERSION_2_34
+%define glib_version 2.34
+Requires: libsoup >= %{libsoup_version}
+BuildRequires: pkgconfig(libsoup-2.4) >= %{libsoup_version}
+%endif
+
 Requires: dbus
 Requires: ofono
 Requires: systemd
 Requires: mapplauncherd
 Requires: glib2 >= %{glib_version}
-Requires: libsoup >= %{libsoup_version}
 Requires: libwspcodec >= %{libwspcodec_version}
 Requires: libgofono >= %{libgofono_version}
 Requires: libgofonoext >= %{libgofonoext_version}
@@ -39,7 +61,6 @@ BuildRequires: pkgconfig(dconf)
 BuildRequires: pkgconfig(libpng)
 BuildRequires: pkgconfig(libexif)
 BuildRequires: pkgconfig(glib-2.0) >= %{glib_version}
-BuildRequires: pkgconfig(libsoup-2.4) >= %{libsoup_version}
 BuildRequires: pkgconfig(libwspcodec) >= %{libwspcodec_version}
 BuildRequires: pkgconfig(libgofono) >= %{libgofono_version}
 BuildRequires: pkgconfig(libgofonoext) >= %{libgofonoext_version}
@@ -94,6 +115,8 @@ MMS command line utilities
 %make_build \
   KEEP_SYMBOLS=1 \
   MMS_ENGINE_VERSION="%{version}" \
+  MIN_GLIB_VERSION="%{min_glib_version}" \
+  LIBSOUP="%{libsoup}" \
   GMIME_PKG="%{gmime_pkg}" \
   release
 %make_build -C tools KEEP_SYMBOLS=1 release

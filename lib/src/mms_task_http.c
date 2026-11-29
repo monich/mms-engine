@@ -16,9 +16,11 @@
 #define GLOG_MODULE_NAME MMS_TASK_HTTP_LOG
 
 #include "mms_task_http.h"
+
 #include "mms_connection.h"
 #include "mms_settings.h"
 #include "mms_file_util.h"
+#include "mms_null_output_stream.h"
 #include "mms_transfer_list.h"
 #include "mms_lib_log.h"
 
@@ -29,6 +31,8 @@
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <net/if.h>
+
+#include <gio/gunixoutputstream.h>
 
 GLOG_MODULE_DEFINE2("mms-task-http", MMS_TASK_LOG);
 
@@ -42,6 +46,46 @@ GLOG_MODULE_DEFINE2("mms-task-http", MMS_TASK_LOG);
 #  define soup_session_async_new soup_session_new
 #endif
 
+#if SOUP_MAJOR_VERSION >= 3
+
+typedef GUri MmsHttpUri;
+typedef GSocketAddress MmsSocketAddress;
+
+#define mms_http_uri_new(uri) g_uri_parse(uri, SOUP_HTTP_URI_FLAGS, NULL)
+#define mms_http_uri_to_string(uri) g_uri_to_string(uri)
+#define mms_http_uri_get_host(uri) g_uri_get_host(uri)
+#define mms_http_uri_free(uri) g_uri_unref(uri)
+static GUri* mms_http_uri_set_host(GUri* uri, const gchar* host)
+{
+    GUri* ret = g_uri_build(g_uri_get_flags(uri), g_uri_get_scheme(uri),
+        g_uri_get_userinfo(uri), host, g_uri_get_port(uri),
+        g_uri_get_path(uri), g_uri_get_query(uri), g_uri_get_fragment(uri));
+
+    g_uri_unref(uri);
+    return ret;
+}
+#define mms_socket_address_new_from_sockaddr(sa,len) \
+    g_socket_address_new_from_native(sa,len)
+
+#define SOUP_SESSION_USER_AGENT "user-agent"
+
+#else /* SOUP_MAJOR_VERSION < 3 */
+
+typedef SoupURI MmsHttpUri;
+typedef SoupAddress MmsSocketAddress;
+
+#define mms_http_uri_new(uri) soup_uri_new(uri)
+#define mms_http_uri_to_string(uri) soup_uri_to_string(uri, FALSE)
+#define mms_http_uri_get_host(uri) ((uri)->host)
+#define mms_http_uri_set_host(uri,host) (soup_uri_set_host(uri,host), uri)
+#define mms_http_uri_free(uri) soup_uri_free(uri)
+#define mms_socket_address_new_from_sockaddr(sa,len) \
+    soup_address_new_from_sockaddr(sa,len)
+#define soup_message_get_request_headers(msg) ((msg)->request_headers)
+#define soup_message_get_response_headers(msg) ((msg)->response_headers)
+
+#endif /* SOUP_MAJOR_VERSION < 3 */
+
 /* HTTP task state */
 typedef enum _mms_http_state {
     MMS_HTTP_READY,         /* Ready to run */
@@ -54,10 +98,15 @@ typedef enum _mms_http_state {
 
 /* Soup message signals */
 enum mms_http_soup_message_signals {
+#if SOUP_MAJOR_VERSION >= 3
+    MMS_SOUP_MESSAGE_SIGNAL_WROTE_BODY_DATA,
+    MMS_SOUP_MESSAGE_SIGNAL_GOT_BODY_DATA,
+#else /* libsoup 2.x */
     MMS_SOUP_MESSAGE_SIGNAL_WROTE_HEADERS,
     MMS_SOUP_MESSAGE_SIGNAL_WROTE_CHUNK,
-    MMS_SOUP_MESSAGE_SIGNAL_GOT_HEADERS,
     MMS_SOUP_MESSAGE_SIGNAL_GOT_CHUNK,
+#endif
+    MMS_SOUP_MESSAGE_SIGNAL_GOT_HEADERS,
     MMS_SOUP_MESSAGE_SIGNAL_COUNT
 };
 
@@ -66,12 +115,11 @@ typedef struct mms_http_transfer {
     MMSConnection* connection;
     SoupSession* session;
     SoupMessage* message;
-    int receive_fd;
-    int send_fd;
-    guint bytes_sent;
-    guint bytes_received;
-    guint bytes_to_send;
-    guint bytes_to_receive;
+    GBytes* send_data;
+    GOutputStream* receive_stream;
+    gsize bytes_sent;
+    gsize bytes_received;
+    gsize bytes_to_receive;
     gulong msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_COUNT];
 } MMSHttpTransfer;
 
@@ -96,11 +144,11 @@ struct mms_task_http_priv {
 G_DEFINE_TYPE(MMSTaskHttp, mms_task_http, MMS_TYPE_TASK)
 
 static
-SoupURI*
+MmsHttpUri*
 mms_http_uri_parse(
     const char* raw_uri)
 {
-    SoupURI* uri = NULL;
+    MmsHttpUri* uri = NULL;
 
     if (raw_uri) {
         static const char* http = "http://";
@@ -112,13 +160,31 @@ mms_http_uri_parse(
         } else {
             uri_to_parse = tmp_uri = g_strconcat(http, raw_uri, NULL);
         }
-        uri = soup_uri_new(uri_to_parse);
+        uri = mms_http_uri_new(uri_to_parse);
         if (!uri) {
             GERR("Could not parse %s as a URI", uri_to_parse);
         }
         g_free(tmp_uri);
     }
     return uri;
+}
+
+static
+void
+mms_http_set_proxy_uri(
+    SoupSession* session,
+    MmsHttpUri* proxy_uri)
+{
+#if SOUP_MAJOR_VERSION >= 3
+    char* uri = mms_http_uri_to_string(proxy_uri);
+    GProxyResolver* resolver = g_simple_proxy_resolver_new(uri, NULL);
+
+    soup_session_set_proxy_resolver(session, resolver);
+    g_object_unref(resolver);
+    g_free(uri);
+#else
+    g_object_set(session, SOUP_SESSION_PROXY_URI, proxy_uri, NULL);
+#endif
 }
 
 static
@@ -138,8 +204,9 @@ mms_http_create_session(
             memset(&ifr, 0, sizeof(ifr));
             strncpy(ifr.ifr_name, conn->netif, IFNAMSIZ-1);
             if (ioctl(fd, SIOCGIFADDR, &ifr) >= 0) {
-                SoupAddress* local_address = soup_address_new_from_sockaddr(
-                    &ifr.ifr_addr, sizeof(ifr.ifr_addr));
+                MmsSocketAddress* local_address =
+                    mms_socket_address_new_from_sockaddr(&ifr.ifr_addr,
+                        sizeof(ifr.ifr_addr));
 
 #  if GUTIL_LOG_DEBUG
                 char buf[128];
@@ -180,10 +247,13 @@ mms_http_create_session(
     }
 
     if (conn->mmsproxy && conn->mmsproxy[0]) {
-        SoupURI* proxy_uri = mms_http_uri_parse(conn->mmsproxy);
+        MmsHttpUri* proxy_uri = mms_http_uri_parse(conn->mmsproxy);
+
         if (proxy_uri) {
+            const char* proxy_host = mms_http_uri_get_host(proxy_uri);
+
             GDEBUG("MMS proxy %s", conn->mmsproxy);
-            if (proxy_uri->host[0] == '0' || strstr(proxy_uri->host, ".0")) {
+            if (proxy_host[0] == '0' || strstr(proxy_host, ".0")) {
                 /*
                  * Some operators provide IP address of the MMS proxy
                  * prepending zeros to each number shorter then 3 digits,
@@ -205,7 +275,7 @@ mms_http_create_session(
                  * proxy URL.
                  */
                 char* host;
-                char** parts = g_strsplit(proxy_uri->host, ".", -1);
+                char** parts = g_strsplit(proxy_host, ".", -1);
                 guint count = g_strv_length(parts);
 
                 if (count == 4) {
@@ -220,14 +290,14 @@ mms_http_create_session(
                         *ptr++ = part;
                     }
                     host = g_strjoinv(".", parts);
-                    GDEBUG("MMS proxy host %s => %s", proxy_uri->host, host);
-                    soup_uri_set_host(proxy_uri, host);
+                    GDEBUG("MMS proxy host %s => %s", proxy_host, host);
+                    proxy_uri = mms_http_uri_set_host(proxy_uri, host);
                     g_free(host);
                 }
                 g_strfreev(parts);
             }
-            g_object_set(session, SOUP_SESSION_PROXY_URI, proxy_uri, NULL);
-            soup_uri_free(proxy_uri);
+            mms_http_set_proxy_uri(session, proxy_uri);
+            mms_http_uri_free(proxy_uri);
         }
     }
 
@@ -245,10 +315,10 @@ mms_http_transfer_new(
     MMSConnection* connection,
     const char* method,
     const char* uri,
-    int receive_fd,
-    int send_fd)
+    GBytes* send_data,
+    GOutputStream* receive_stream)
 {
-    SoupURI* soup_uri = mms_http_uri_parse(uri);
+    MmsHttpUri* soup_uri = mms_http_uri_parse(uri);
 
     if (soup_uri) {
         MMSHttpTransfer* tx = g_new0(MMSHttpTransfer, 1);
@@ -256,19 +326,21 @@ mms_http_transfer_new(
         tx->session = mms_http_create_session(cfg, connection);
         tx->message = soup_message_new_from_uri(method, soup_uri);
         tx->connection = mms_connection_ref(connection);
-        tx->receive_fd = receive_fd;
-        tx->send_fd = send_fd;
-        soup_uri_free(soup_uri);
+        if (send_data) tx->send_data = g_bytes_ref(send_data);
+        gutil_object_ref(tx->receive_stream = receive_stream);
+        mms_http_uri_free(soup_uri);
         soup_message_set_flags(tx->message,
             SOUP_MESSAGE_NO_REDIRECT |
             SOUP_MESSAGE_NEW_CONNECTION);
-        soup_message_headers_append(tx->message->request_headers,
-            "Connection", "close");
+        soup_message_headers_append
+            (soup_message_get_request_headers(tx->message),
+                "Connection", "close");
         if (cfg->uaprof && cfg->uaprof[0]) {
             const char* uaprof_header = "x-wap-profile";
             GVERBOSE("%s %s", uaprof_header, cfg->uaprof);
-            soup_message_headers_append(tx->message->request_headers,
-                uaprof_header, cfg->uaprof);
+            soup_message_headers_append
+                (soup_message_get_request_headers(tx->message),
+                    uaprof_header, cfg->uaprof);
         }
         return tx;
     }
@@ -287,8 +359,8 @@ mms_http_transfer_free(
         g_object_unref(tx->session);
         g_object_unref(tx->message);
         mms_connection_unref(tx->connection);
-        if (tx->receive_fd >= 0) close(tx->receive_fd);
-        if (tx->send_fd >= 0) close(tx->send_fd);
+        if (tx->send_data) g_bytes_unref(tx->send_data);
+        gutil_object_unref(tx->receive_stream);
         g_free(tx);
     }
 }
@@ -296,33 +368,32 @@ mms_http_transfer_free(
 static
 void
 mms_task_http_send_progress(
-    MMSTaskHttp* http)
+    MMSTaskHttp* self)
 {
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttpPriv* priv = self->priv;
     MMSHttpTransfer* tx = priv->tx;
 
-    if (tx) {
-        GASSERT(tx->bytes_sent <= tx->bytes_to_send);
-        mms_transfer_list_transfer_send_progress(http->transfers,
-            http->task.id, priv->transfer_type, tx->bytes_sent,
-            tx->bytes_to_send);
+    if (tx && tx->send_data) {
+        mms_transfer_list_transfer_send_progress(self->transfers,
+            self->task.id, priv->transfer_type, tx->bytes_sent,
+            g_bytes_get_size(tx->send_data));
     }
 }
 
 static
 void
 mms_task_http_receive_progress(
-    MMSTaskHttp* http)
+    MMSTaskHttp* self)
 {
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttpPriv* priv = self->priv;
     MMSHttpTransfer* tx = priv->tx;
 
     if (tx) {
         /* Some operators don't provide Content-Length */
         GASSERT(!tx->bytes_to_receive ||
             tx->bytes_received <= tx->bytes_to_receive);
-        mms_transfer_list_transfer_receive_progress(http->transfers,
-            http->task.id, priv->transfer_type, tx->bytes_received,
+        mms_transfer_list_transfer_receive_progress(self->transfers,
+            self->task.id, priv->transfer_type, tx->bytes_received,
             tx->bytes_to_receive);
     }
 }
@@ -330,39 +401,39 @@ mms_task_http_receive_progress(
 static
 void
 mms_task_http_set_state(
-    MMSTaskHttp* http,
+    MMSTaskHttp* self,
     MMS_HTTP_STATE new_state,
     SoupStatus ss)
 {
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttpPriv* priv = self->priv;
 
     if (priv->transaction_state != new_state &&
         priv->transaction_state != MMS_HTTP_DONE) {
-        MMSTaskHttpClass* klass = GET_THIS_CLASS(http);
+        MMSTaskHttpClass* klass = GET_THIS_CLASS(self);
         const gboolean is_active = (new_state == MMS_HTTP_ACTIVE);
 
         /* Notify interested parties about transfer state changes */
         if (is_active != (priv->transaction_state == MMS_HTTP_ACTIVE)) {
             if (is_active) {
-                mms_transfer_list_transfer_started(http->transfers,
-                    http->task.id, priv->transfer_type);
-                mms_task_http_send_progress(http);
+                mms_transfer_list_transfer_started(self->transfers,
+                    self->task.id, priv->transfer_type);
+                mms_task_http_send_progress(self);
             } else {
-                mms_transfer_list_transfer_finished(http->transfers,
-                    http->task.id, priv->transfer_type);
+                mms_transfer_list_transfer_finished(self->transfers,
+                    self->task.id, priv->transfer_type);
             }
         }
 
         priv->transaction_state = new_state;
         switch (new_state) {
         case MMS_HTTP_ACTIVE:
-            if (klass->fn_started) klass->fn_started(http);
+            if (klass->fn_started) klass->fn_started(self);
             break;
         case MMS_HTTP_PAUSED:
-            if (klass->fn_paused) klass->fn_paused(http);
+            if (klass->fn_paused) klass->fn_paused(self);
             break;
         case MMS_HTTP_DONE:
-            if (klass->fn_done) klass->fn_done(http, priv->receive_path, ss);
+            if (klass->fn_done) klass->fn_done(self, priv->receive_path, ss);
             break;
         case MMS_HTTP_READY:
             break;
@@ -373,9 +444,9 @@ mms_task_http_set_state(
 static
 void
 mms_task_http_finish_transfer(
-    MMSTaskHttp* http)
+    MMSTaskHttp* self)
 {
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttpPriv* priv = self->priv;
 
     if (priv->tx) {
         mms_http_transfer_free(priv->tx);
@@ -386,106 +457,175 @@ mms_task_http_finish_transfer(
 static
 void
 mms_task_http_finished(
-    SoupSession* session,
-    SoupMessage* msg,
-    gpointer user_data)
+    MMSTaskHttp* self,
+    SoupStatus http_status,
+    const char* http_reason,
+    const char* content_type)
 {
-    MMSTaskHttp* http = user_data;
-    MMSTaskHttpPriv* priv = http->priv;
-
-    if (priv->tx && priv->tx->session == session) {
-        MMS_HTTP_STATE next_http_state;
-        MMSTask* task = &http->task;
-        SoupStatus http_status = msg->status_code;
+    MMSTask* task = &self->task;
+    MMS_HTTP_STATE next_http_state;
 
 #if GUTIL_LOG_DEBUG
-        MMSHttpTransfer* tx = priv->tx;
-        if (tx->bytes_received) {
-            GDEBUG("HTTP status %u [%s] %u byte(s)", msg->status_code,
-                soup_message_headers_get_content_type(msg->response_headers,
-                NULL), tx->bytes_received);
-        } else {
-            GDEBUG("HTTP status %u (%s)", msg->status_code,
-                soup_status_get_phrase(msg->status_code));
-        }
+    MMSHttpTransfer* tx = self->priv->tx;
+    if (tx->bytes_received) {
+        GDEBUG("HTTP status %u [%s] %" G_GSIZE_FORMAT " byte(s)",
+            http_status, content_type, tx->bytes_received);
+    } else if (http_reason) {
+        GDEBUG("HTTP status %u (%s)", http_status, http_reason);
+    } else if (http_status) {
+        GDEBUG("HTTP status %u", http_status);
+    } else {
+        GDEBUG("HTTP error");
+    }
 #endif /* GUTIL_LOG_DEBUG */
 
-        if (SOUP_STATUS_IS_SUCCESSFUL(msg->status_code)) {
-            next_http_state = MMS_HTTP_DONE;
-            mms_task_set_state(task, MMS_TASK_STATE_DONE);
+    /* Will retry if this was an I/O error, otherwise we consider
+     * it a permanent failure */
+    if (SOUP_STATUS_IS_TRANSPORT_ERROR(http_status)) {
+        if (mms_task_retry(task)) {
+            next_http_state = MMS_HTTP_PAUSED;
         } else {
-            /* Will retry if this was an I/O error, otherwise we consider
-             * it a permanent failure */
-            if (SOUP_STATUS_IS_TRANSPORT_ERROR(msg->status_code)) {
-                if (mms_task_retry(task)) {
-                    next_http_state = MMS_HTTP_PAUSED;
-                } else {
-                    next_http_state = MMS_HTTP_DONE;
-                    http_status = SOUP_STATUS_CANCELLED;
-                }
-            } else {
-                next_http_state = MMS_HTTP_DONE;
-                GWARN("HTTP error %u (%s)", msg->status_code,
-                    soup_status_get_phrase(msg->status_code));
-                mms_task_set_state(task, MMS_TASK_STATE_DONE);
-            }
+            next_http_state = MMS_HTTP_DONE;
         }
-        mms_task_http_set_state(http, next_http_state, http_status);
+    } else if (SOUP_STATUS_IS_SUCCESSFUL(http_status)) {
+        next_http_state = MMS_HTTP_DONE;
+        mms_task_set_state(task, MMS_TASK_STATE_DONE);
     } else {
-        GVERBOSE_("ignoring stale completion message");
+        next_http_state = MMS_HTTP_DONE;
+        GWARN("HTTP error %u (%s)", http_status, http_reason);
+        mms_task_set_state(task, MMS_TASK_STATE_DONE);
     }
-}
-
-static
-void
-mms_task_http_write_next_chunk(
-    SoupMessage* msg,
-    MMSTaskHttp* http)
-{
-    MMSTaskHttpPriv* priv = http->priv;
-    MMSHttpTransfer* tx = priv->tx;
-
-#if GUTIL_LOG_VERBOSE
-    if (tx->bytes_sent) {
-        GVERBOSE("%u bytes sent", tx->bytes_sent);
-    }
-#endif
-    GASSERT(tx && tx->message == msg);
-    if (tx && tx->message == msg) {
-        void* chunk = g_malloc(MMS_HTTP_MAX_CHUNK);
-        int nbytes = read(tx->send_fd, chunk, MMS_HTTP_MAX_CHUNK);
-
-        if (nbytes > 0) {
-            tx->bytes_sent += nbytes;
-            soup_message_body_append_take(msg->request_body, chunk, nbytes);
-            mms_task_http_send_progress(http);
-            return;
-        }
-        g_free(chunk);
-    }
-    soup_message_body_complete(msg->request_body);
+    mms_task_http_set_state(self, next_http_state, http_status);
 }
 
 static
 void
 mms_task_http_got_headers(
     SoupMessage* msg,
-    MMSTaskHttp* http)
+    MMSTaskHttp* self)
 {
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttpPriv* priv = self->priv;
     MMSHttpTransfer* tx = priv->tx;
 
     GASSERT(tx && tx->message == msg);
     if (tx && tx->message == msg) {
         GASSERT(!tx->bytes_received);
-        tx->bytes_to_receive = (guint)soup_message_headers_get_content_length(
-            msg->response_headers);
+        tx->bytes_to_receive = (guint) soup_message_headers_get_content_length
+            (soup_message_get_response_headers(msg));
 #if GUTIL_LOG_VERBOSE
         if (tx->bytes_to_receive) {
-            GVERBOSE("Receiving %u bytes", tx->bytes_to_receive);
+            GVERBOSE("Receiving %" G_GSIZE_FORMAT " bytes",
+                tx->bytes_to_receive);
         }
 #endif
-        mms_task_http_receive_progress(http);
+        mms_task_http_receive_progress(self);
+    }
+}
+
+#if SOUP_MAJOR_VERSION >= 3
+
+static
+void
+mms_task_http_wrote_body_data(
+    SoupMessage* msg,
+    guint chunk_size,
+    MMSTaskHttp* self)
+{
+    MMSHttpTransfer* tx = self->priv->tx;
+    gsize total = g_bytes_get_size(tx->send_data);
+
+    tx->bytes_sent = MIN(tx->bytes_sent + chunk_size, total);
+    GVERBOSE("%" G_GSIZE_FORMAT " bytes sent", tx->bytes_sent);
+    mms_task_http_send_progress(self);
+}
+
+static
+void
+mms_task_http_got_body_data(
+    SoupMessage* msg,
+    guint chunk_size,
+    MMSTaskHttp* self)
+{
+    MMSTaskHttpPriv* priv = self->priv;
+    MMSHttpTransfer* tx = priv->tx;
+
+    GASSERT(tx && tx->message == msg);
+    if (tx && tx->message == msg) {
+        if (tx->bytes_to_receive) {
+            tx->bytes_received = MIN(tx->bytes_received + chunk_size,
+                tx->bytes_to_receive);
+        } else {
+            /* The total size if unknown */
+            tx->bytes_received += chunk_size;
+        }
+
+        GVERBOSE("%" G_GSIZE_FORMAT " bytes received", tx->bytes_received);
+        mms_task_http_receive_progress(self);
+    }
+}
+
+static
+void
+mms_task_http_io_finished(
+    GObject* object,
+    GAsyncResult* res,
+    gpointer user_data)
+{
+    SoupSession* session = SOUP_SESSION(object);
+    MMSTaskHttp* self = THIS(user_data);
+    MMSTaskHttpPriv* priv = self->priv;
+    GError* error = NULL;
+
+    soup_session_send_and_splice_finish(session, res, &error);
+    if (priv->tx && priv->tx->session == session) {
+        SoupMessage* msg = priv->tx->message;
+
+        if (error) {
+            GERR("%s", GERRMSG(error));
+            g_error_free(error);
+            mms_task_http_finished(self, SOUP_STATUS_NONE, NULL, NULL);
+        } else {
+            mms_task_http_finished(self, soup_message_get_status(msg),
+                soup_message_get_reason_phrase(msg),
+                soup_message_headers_get_content_type
+                    (soup_message_get_response_headers(msg), NULL));
+        }
+    } else {
+        GVERBOSE_("ignoring stale completion");
+        g_clear_error(&error);
+    }
+    g_object_unref(self);
+}
+
+#else /* SOUP_MAJOR_VERSION < 3 */
+
+static
+void
+mms_task_http_write_next_chunk(
+    SoupMessage* msg,
+    MMSTaskHttp* self)
+{
+    MMSTaskHttpPriv* priv = self->priv;
+    MMSHttpTransfer* tx = priv->tx;
+    gsize total = 0;
+    const guchar* bytes = g_bytes_get_data(tx->send_data, &total);
+
+#if GUTIL_LOG_VERBOSE
+    if (tx->bytes_sent) {
+        GVERBOSE("%" G_GSIZE_FORMAT " bytes sent", tx->bytes_sent);
+    }
+#endif
+
+    if (tx->bytes_sent < total) {
+        gsize nbytes = MIN(MMS_HTTP_MAX_CHUNK, total - tx->bytes_sent);
+        void* chunk = g_malloc(nbytes);
+
+        memcpy(chunk, bytes + tx->bytes_sent, nbytes);
+        tx->bytes_sent += nbytes;
+        soup_message_body_append_take(msg->request_body, chunk, nbytes);
+        mms_task_http_send_progress(self);
+    } else {
+        soup_message_body_complete(msg->request_body);
     }
 }
 
@@ -494,144 +634,205 @@ void
 mms_task_http_got_chunk(
     SoupMessage* msg,
     SoupBuffer* buf,
-    MMSTaskHttp* http)
+    MMSTaskHttp* self)
 {
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttpPriv* priv = self->priv;
     MMSHttpTransfer* tx = priv->tx;
 
     GASSERT(tx && tx->message == msg);
     if (tx && tx->message == msg) {
+        GError* error = NULL;
+
         tx->bytes_received += buf->length;
-        GVERBOSE("%u bytes received", tx->bytes_received);
-        if (write(tx->receive_fd, buf->data, buf->length) == (int)buf->length) {
-            mms_task_http_receive_progress(http);
+        GVERBOSE("%" G_GSIZE_FORMAT " bytes received", tx->bytes_received);
+        if (g_output_stream_write_all(tx->receive_stream, buf->data,
+            buf->length, NULL, NULL, &error)) {
+            mms_task_http_receive_progress(self);
         } else {
-            GERR("Write error: %s", strerror(errno));
-            mms_task_http_finish_transfer(http);
-            mms_task_http_set_state(http, MMS_HTTP_PAUSED, 0);
-            mms_task_set_state(&http->task, MMS_TASK_STATE_SLEEP);
+            GERR("Write error: %s", GERRMSG(error));
+            g_error_free(error);
+            mms_task_http_finish_transfer(self);
+            mms_task_http_set_state(self, MMS_HTTP_PAUSED, 0);
+            mms_task_set_state(&self->task, MMS_TASK_STATE_SLEEP);
         }
     }
 }
 
 static
+void
+mms_task_http_io_finished(
+    SoupSession* session,
+    SoupMessage* msg,
+    gpointer user_data)
+{
+    MMSTaskHttp* self = THIS(user_data);
+    MMSTaskHttpPriv* priv = self->priv;
+
+    if (priv->tx && priv->tx->session == session) {
+        mms_task_http_finished(self, msg->status_code,
+            soup_status_get_phrase(msg->status_code),
+            soup_message_headers_get_content_type(msg->response_headers, NULL));
+    } else {
+        GVERBOSE_("ignoring stale completion message");
+    }
+    g_object_unref(self);
+}
+
+#endif /* SOUP_MAJOR_VERSION < 3 */
+
+static
 gboolean
 mms_task_http_start(
-    MMSTaskHttp* http,
+    MMSTaskHttp* self,
     MMSConnection* connection)
 {
-    int send_fd = -1;
-    int receive_fd = -1;
-    guint bytes_to_send = 0;
-    MMSTaskHttpPriv* priv = http->priv;
+    GBytes* send_data = NULL;
+    GOutputStream* receive_stream = NULL;
+    MMSTaskHttpPriv* priv = self->priv;
+    gboolean ok = FALSE;
 
     GASSERT(mms_connection_is_open(connection));
-    mms_task_http_finish_transfer(http);
+    mms_task_http_finish_transfer(self);
 
     /* Open the files */
     if (priv->send_path) {
-        send_fd = open(priv->send_path, O_RDONLY | O_BINARY);
-        if (send_fd >= 0) {
-            struct stat st;
-            int err = fstat(send_fd, &st);
-            if (!err) {
-                bytes_to_send = st.st_size;
-            } else {
-                GERR("Can't stat %s: %s", priv->send_path, strerror(errno));
-                close(send_fd);
-                send_fd = -1;
-            }
+        GError* error = NULL;
+        GMappedFile* map = g_mapped_file_new(priv->send_path, FALSE, &error);
+
+        if (map) {
+            send_data = g_mapped_file_get_bytes(map);
+            g_mapped_file_unref(map);
         } else {
-            GERR("Can't open %s: %s", priv->send_path, strerror(errno));
+            GERR("Can't map %s: %s", priv->send_path, GERRMSG(error));
+            g_error_free(error);
         }
     }
 
     if (priv->receive_file) {
-        char* dir = mms_task_dir(&http->task);
+        char* dir = mms_task_dir(&self->task);
+        int fd;
+
         if (priv->receive_path) {
             unlink(priv->receive_path);
             g_free(priv->receive_path);
             priv->receive_path = NULL;
         }
-        receive_fd = mms_create_file(dir, priv->receive_file,
+        fd = mms_create_file(dir, priv->receive_file,
             &priv->receive_path, NULL);
+        if (fd >= 0) {
+            receive_stream = g_unix_output_stream_new(fd, TRUE);
+        }
         g_free(dir);
     }
 
-    if ((!priv->send_path || send_fd >= 0) &&
-        (!priv->receive_path || receive_fd >= 0) &&
-        (send_fd >= 0 || receive_fd >= 0)) {
+    if ((!priv->send_path || send_data) &&
+        (!priv->receive_path || receive_stream) &&
+        (send_data || receive_stream)) {
 
         /* Set up the transfer */
         const char* uri = priv->uri ? priv->uri : connection->mmsc;
 
-        priv->tx = mms_http_transfer_new(mms_task_sim_settings(&http->task),
+        priv->tx = mms_http_transfer_new(mms_task_sim_settings(&self->task),
             connection, priv->send_path ? SOUP_METHOD_POST : SOUP_METHOD_GET,
-            uri, receive_fd, send_fd);
+            uri, send_data, receive_stream);
         if (priv->tx) {
             MMSHttpTransfer* tx = priv->tx;
             SoupMessage* msg = tx->message;
-            soup_message_body_set_accumulate(msg->response_body, FALSE);
 
             /* If we have data to send */
             if (priv->send_path) {
-                tx->bytes_to_send = bytes_to_send;
+#if SOUP_MAJOR_VERSION >= 3
+                soup_message_set_request_body_from_bytes(msg,
+                    MMS_CONTENT_TYPE, send_data);
+
+                /* Connect the signals */
+                tx->msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_WROTE_BODY_DATA] =
+                    g_signal_connect(msg, "wrote-body-data",
+                    G_CALLBACK(mms_task_http_wrote_body_data), self);
+
+#else /* SOUP_MAJOR_VERSION < 3 */
+
                 soup_message_headers_set_content_type(
-                    msg->request_headers,
+                    soup_message_get_request_headers(msg),
                     MMS_CONTENT_TYPE, NULL);
                 soup_message_headers_set_content_length(
-                    msg->request_headers,
-                    bytes_to_send);
+                    soup_message_get_request_headers(msg),
+                    g_bytes_get_size(send_data));
 
                 /* Connect the signals */
                 tx->msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_WROTE_HEADERS] =
-                    g_signal_connect(msg, "wrote_headers",
-                    G_CALLBACK(mms_task_http_write_next_chunk), http);
+                    g_signal_connect(msg, "wrote-headers",
+                    G_CALLBACK(mms_task_http_write_next_chunk), self);
                 tx->msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_WROTE_CHUNK] =
-                    g_signal_connect(msg, "wrote_chunk",
-                    G_CALLBACK(mms_task_http_write_next_chunk), http);
+                    g_signal_connect(msg, "wrote-chunk",
+                    G_CALLBACK(mms_task_http_write_next_chunk), self);
+#endif /* SOUP_MAJOR_VERSION < 3 */
             }
 
             /* If we expect to receive data */
             if (priv->receive_path) {
-                tx->msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_GOT_HEADERS] =
-                    g_signal_connect(msg, "got_headers",
-                    G_CALLBACK(mms_task_http_got_headers), http);
+#if SOUP_MAJOR_VERSION >= 3
+                tx->msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_GOT_BODY_DATA] =
+                    g_signal_connect(msg, "got-body-data",
+                    G_CALLBACK(mms_task_http_got_body_data), self);
+#else /* SOUP_MAJOR_VERSION < 3 */
+                soup_message_body_set_accumulate(msg->response_body, FALSE);
+
                 tx->msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_GOT_CHUNK] =
-                    g_signal_connect(msg, "got_chunk",
-                    G_CALLBACK(mms_task_http_got_chunk), http);
+                    g_signal_connect(msg, "got-chunk",
+                    G_CALLBACK(mms_task_http_got_chunk), self);
+#endif /* SOUP_MAJOR_VERSION < 3 */
+
+                tx->msg_signal_id[MMS_SOUP_MESSAGE_SIGNAL_GOT_HEADERS] =
+                    g_signal_connect(msg, "got-headers",
+                    G_CALLBACK(mms_task_http_got_headers), self);
             }
 
             /* Start the transfer */
 #if GUTIL_LOG_DEBUG
             if (priv->send_path) {
+                const gsize bytes_to_send = g_bytes_get_size(send_data);
+
                 if (priv->receive_path) {
-                    GDEBUG("%s (%u bytes) -> %s -> %s", priv->send_path,
-                        bytes_to_send, uri, priv->receive_path);
+                    GDEBUG("%s (%" G_GSIZE_FORMAT " bytes) -> %s -> %s",
+                        priv->send_path, bytes_to_send, uri,
+                        priv->receive_path);
                 } else {
-                    GDEBUG("%s (%u bytes) -> %s", priv->send_path,
-                        bytes_to_send, uri);
+                    GDEBUG("%s (%" G_GSIZE_FORMAT " bytes) -> %s",
+                        priv->send_path, bytes_to_send, uri);
                 }
             } else {
                 GDEBUG("%s -> %s", uri, priv->receive_path);
-
             }
 #endif /* GUTIL_LOG_DEBUG */
 
-            mms_task_http_set_state(http, MMS_HTTP_ACTIVE, 0);
+            mms_task_http_set_state(self, MMS_HTTP_ACTIVE, 0);
 
+#if SOUP_MAJOR_VERSION >= 3
+            if (!receive_stream) {
+                receive_stream = mms_null_output_stream_new();
+            }
+            soup_session_send_and_splice_async(tx->session,
+                msg, receive_stream,
+                G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
+                G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+                G_PRIORITY_DEFAULT, NULL,
+                mms_task_http_io_finished, g_object_ref(self));
+
+#else  /* SOUP_MAJOR_VERSION < 3 */
             /* Soup message queue will unref the message when it's finished
              * with it, so we need to add one more reference if we need to
              * keep the message pointer too. */
             g_object_ref(msg);
-            soup_session_queue_message(priv->tx->session, msg,
-                mms_task_http_finished, http);
-            return TRUE;
+            soup_session_queue_message(tx->session, msg,
+                mms_task_http_io_finished, g_object_ref(self));
+#endif /* SOUP_MAJOR_VERSION < 3 */
+            ok = TRUE;
         }
     }
-    if (receive_fd >= 0) close(receive_fd);
-    if (send_fd >= 0) close(send_fd);
-    return FALSE;
+    gutil_object_unref(receive_stream);
+    if (send_data) g_bytes_unref(send_data);
+    return ok;
 }
 
 static
@@ -641,15 +842,15 @@ mms_task_http_transmit(
     MMSConnection* conn)
 {
     if (task->state != MMS_TASK_STATE_TRANSMITTING) {
-        MMSTaskHttp* http = THIS(task);
+        MMSTaskHttp* self = THIS(task);
 
-        if (mms_task_http_start(http, conn)) {
+        if (mms_task_http_start(self, conn)) {
             mms_task_set_state(task, MMS_TASK_STATE_TRANSMITTING);
         } else {
             MMSTaskHttpClass* klass = GET_THIS_CLASS(task);
 
             if (klass->fn_done) {
-                klass->fn_done(http, NULL, SOUP_STATUS_IO_ERROR);
+                klass->fn_done(self, NULL, SOUP_STATUS_NONE);
             }
             mms_task_set_state(task, MMS_TASK_STATE_DONE);
         }
@@ -661,10 +862,10 @@ void
 mms_task_http_run(
     MMSTask* task)
 {
-    MMSTaskHttp* http = THIS(task);
+    MMSTaskHttp* self = THIS(task);
 
     mms_task_set_state(task,
-        (http->priv->connection_type == MMS_CONNECTION_TYPE_USER) ?
+        (self->priv->connection_type == MMS_CONNECTION_TYPE_USER) ?
         MMS_TASK_STATE_NEED_USER_CONNECTION : MMS_TASK_STATE_NEED_CONNECTION);
 }
 
@@ -687,10 +888,10 @@ void
 mms_task_http_cancel(
     MMSTask* task)
 {
-    MMSTaskHttp* http = THIS(task);
+    MMSTaskHttp* self = THIS(task);
 
-    mms_task_http_finish_transfer(http);
-    mms_task_http_set_state(http, MMS_HTTP_DONE, SOUP_STATUS_CANCELLED);
+    mms_task_http_finish_transfer(self);
+    mms_task_http_set_state(self, MMS_HTTP_DONE, SOUP_STATUS_NONE);
     MMS_TASK_CLASS(PARENT_CLASS)->fn_cancel(task);
 }
 
@@ -703,9 +904,9 @@ void
 mms_task_http_dispose(
     GObject* object)
 {
-    MMSTaskHttp* http = THIS(object);
+    MMSTaskHttp* self = THIS(object);
 
-    mms_task_http_finish_transfer(http);
+    mms_task_http_finish_transfer(self);
     G_OBJECT_CLASS(PARENT_CLASS)->dispose(object);
 }
 
@@ -717,11 +918,11 @@ void
 mms_task_http_finalize(
     GObject* object)
 {
-    MMSTaskHttp* http = THIS(object);
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttp* self = THIS(object);
+    MMSTaskHttpPriv* priv = self->priv;
 
     GASSERT(!priv->tx);
-    if (!task_config(&http->task)->keep_temp_files) {
+    if (!task_config(&self->task)->keep_temp_files) {
         mms_remove_file_and_dir(priv->send_path);
         mms_remove_file_and_dir(priv->receive_path);
     }
@@ -730,7 +931,7 @@ mms_task_http_finalize(
     g_free(priv->send_path);
     g_free(priv->receive_path);
     g_free(priv->receive_file);
-    mms_transfer_list_unref(http->transfers);
+    mms_transfer_list_unref(self->transfers);
     G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
 }
 
@@ -760,9 +961,9 @@ mms_task_http_class_init(
 static
 void
 mms_task_http_init(
-    MMSTaskHttp*  http)
+    MMSTaskHttp* self)
 {
-    http->priv = G_TYPE_INSTANCE_GET_PRIVATE(http, THIS_TYPE,
+    self->priv = G_TYPE_INSTANCE_GET_PRIVATE(self, THIS_TYPE,
         MMSTaskHttpPriv);
 }
 
@@ -783,20 +984,20 @@ mms_task_http_alloc(
     const char* send_file,      /* File to read data from (optional) */
     MMS_CONNECTION_TYPE ct)
 {
-    MMSTaskHttp* http = mms_task_alloc(type ? type : THIS_TYPE,
+    MMSTaskHttp* self = mms_task_alloc(type ? type : THIS_TYPE,
         settings, handler, name, id, imsi);
-    MMSTaskHttpPriv* priv = http->priv;
+    MMSTaskHttpPriv* priv = self->priv;
 
-    http->transfers = mms_transfer_list_ref(transfers);
+    self->transfers = mms_transfer_list_ref(transfers);
     priv->uri = g_strdup(uri);
     priv->receive_file = g_strdup(receive_file);
     priv->transfer_type = g_strdup(name);
     priv->connection_type = ct;
     if (send_file) {
-        priv->send_path = mms_task_file(&http->task, send_file);
+        priv->send_path = mms_task_file(&self->task, send_file);
         GASSERT(g_file_test(priv->send_path, G_FILE_TEST_IS_REGULAR));
     }
-    return http;
+    return self;
 }
 
 void*

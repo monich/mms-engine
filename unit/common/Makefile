@@ -25,7 +25,7 @@ include $(LIB_DIR)/Config.mak
 # Required packages
 #
 
-PKGS += $(GMIME_PKG) glib-2.0 libsoup-2.4 libglibutil
+PKGS += $(GMIME_PKG) $(LIBSOUP_PKG) glib-2.0 libglibutil
 LIB_PKGS += $(PKGS) libwspcodec $(RESIZE_PKG)
 
 #

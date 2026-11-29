@@ -12,7 +12,7 @@ include Config.mak
 # Required packages
 #
 
-PKGS = $(GMIME_PKG) $(RESIZE_PKG) libglibutil libwspcodec libsoup-2.4 glib-2.0
+PKGS = $(GMIME_PKG) $(LIBSOUP_PKG) $(RESIZE_PKG) libglibutil libwspcodec glib-2.0 gio-unix-2.0
 
 #
 # Default target
@@ -34,13 +34,14 @@ SRC = \
   mms_connman.c \
   mms_dispatcher.c \
   mms_error.c \
+  mms_file_util.c \
   mms_handler.c \
   mms_lib_util.c \
-  mms_file_util.c \
   mms_message.c \
+  mms_null_output_stream.c \
   mms_settings.c \
-  mms_task.c \
   mms_task_ack.c \
+  mms_task.c \
   mms_task_decode.c \
   mms_task_encode.c \
   mms_task_http.c \

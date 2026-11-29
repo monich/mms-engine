@@ -26,6 +26,10 @@
 #  define SOUP_STATUS_MISSING 1
 #endif
 
+#ifndef SOUP_STATUS_IS_TRANSPORT_ERROR
+#  define SOUP_STATUS_IS_TRANSPORT_ERROR(soup_status) (!(soup_status))
+#endif
+
 #if SOUP_STATUS_MISSING
 #  define SoupStatus SoupKnownStatusCode
 #endif

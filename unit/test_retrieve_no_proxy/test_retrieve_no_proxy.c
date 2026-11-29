@@ -1,6 +1,6 @@
 /*
+ * Copyright (C) 2026 Jolla Mobile Ltd
  * Copyright (C) 2013-2020 Jolla Ltd.
- * Copyright (C) 2013-2020 Slava Monich <slava.monich@jolla.com>
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License version 2 as
@@ -83,7 +83,7 @@ test_retrieve_no_proxy(
     TestDirs dirs;
     GError* error = NULL;
     guint port;
-    char* port_string;
+    char* url_suffix;
     char* push_data;
     gsize push_len;
 
@@ -122,16 +122,16 @@ test_retrieve_no_proxy(
 
     port = test_http_get_port(test.http);
     mms_connman_test_set_port(test.cm, port, FALSE);
-    port_string = g_strdup_printf("%u", port);
+    url_suffix = g_strdup_printf("%u/", port);
 
-    push_len = strlen(port_string) + 1 + sizeof(push_template);
+    push_len = strlen(url_suffix) + 1 + sizeof(push_template);
     push_data = g_malloc(push_len);
     memcpy(push_data, push_template, sizeof(push_template));
-    strcpy(push_data + sizeof(push_template), port_string);
+    strcpy(push_data + sizeof(push_template), url_suffix);
     test.notification_ind = g_bytes_new(push_data, push_len);
 
     g_free(push_data);
-    g_free(port_string);
+    g_free(url_suffix);
     mms_settings_unref(settings);
 
     /* Start the dispatcher */

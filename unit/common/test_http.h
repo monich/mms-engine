@@ -1,4 +1,5 @@
 /*
+ * Copyright (C) 2026 Jolla Mobile Ltd
  * Copyright (C) 2013-2016 Jolla Ltd.
  *
  * This program is free software; you can redistribute it and/or modify
@@ -19,6 +20,9 @@
 
 /* Local HTTP server for emulating MMSC */
 typedef struct test_http TestHttp;
+
+/* Emulating abort requires libsoup3 */
+#define TEST_HTTP_STATUS_ABORT (-1)
 
 TestHttp*
 test_http_new(

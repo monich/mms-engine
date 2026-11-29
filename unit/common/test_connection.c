@@ -86,10 +86,10 @@ mms_connection_test_new(
     if (port) {
         conn->netif = test->netif = g_strdup("lo");
         if (proxy) {
-            test->mmsc = g_strdup("http://mmsc");
+            test->mmsc = g_strdup("http://mmsc/");
             test->mmsproxy = g_strdup_printf("%s:%hu", proxy, port);
         } else {
-            test->mmsc = g_strdup_printf("http://127.0.0.1:%hu", port);
+            test->mmsc = g_strdup_printf("http://127.0.0.1:%hu/", port);
         }
         conn->mmsc = test->mmsc;
         conn->mmsproxy = test->mmsproxy;

@@ -2,9 +2,21 @@
 
 GMIME_PKG ?= gmime-3.0
 
+# libsoup
+
+LIBSOUP ?= $(shell echo `if pkg-config --exists libsoup-3.0 ; then echo 3; else echo 2; fi`)
+
+ifeq ($(LIBSOUP),3)
+LIBSOUP_PKG ?= libsoup-3.0
+MIN_GLIB_VERSION ?= GLIB_VERSION_2_70
+else
+LIBSOUP_PKG ?= libsoup-2.4
+MIN_GLIB_VERSION ?= GLIB_VERSION_2_34
+endif
+
 # GLib requirements
 
-DEFINES += -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_32 \
+DEFINES += -DGLIB_VERSION_MAX_ALLOWED=$(MIN_GLIB_VERSION) \
   -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_MAX_ALLOWED \
 
 #MMS_RESIZE = ImageMagick
@@ -30,4 +42,3 @@ else
     RESIZE_CPPFLAGS = $(shell pkg-config --cflags $(RESIZE_PKG))
   endif
 endif
-
