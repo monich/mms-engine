@@ -25,6 +25,7 @@ typedef struct mms_connection_test {
     char* mmsc;
     char* mmsproxy;
     char* netif;
+    char** dns;
 } MMSConnectionTest;
 
 #define PARENT_CLASS mms_connection_test_parent_class
@@ -84,6 +85,12 @@ mms_connection_test_new(
 
     conn->imsi = test->imsi = g_strdup(imsi);
     if (port) {
+        const char* dns = getenv("MMS_ENGINE_TEST_DNS");
+
+        if (dns) {
+            conn->dns = (const char* const*) (test->dns =
+                g_strsplit(dns, ",", -1));
+        }
         conn->netif = test->netif = g_strdup("lo");
         if (proxy) {
             test->mmsc = g_strdup("http://mmsc/");
@@ -120,6 +127,7 @@ mms_connection_test_finalize(
     g_free(test->mmsc);
     g_free(test->mmsproxy);
     g_free(test->netif);
+    g_strfreev(test->dns);
     G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
 }
 

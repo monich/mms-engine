@@ -15,7 +15,7 @@ include $(MMS_LIB_DIR)/Config.mak
 #
 
 PKGS = gio-unix-2.0 gio-2.0 dconf libgofono libgofonoext libdbusaccess libglibutil libdbuslogserver-gio
-LIB_PKGS = $(PKGS) $(GMIME_PKG) $(LIBSOUP_PKG) $(RESIZE_PKG) libwspcodec
+LIB_PKGS = $(PKGS) $(GMIME_PKG) $(LIBSOUP_PKG) $(RESOLVER_PKG) $(RESIZE_PKG) libwspcodec
 
 #
 # Default target

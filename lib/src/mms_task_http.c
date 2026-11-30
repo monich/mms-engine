@@ -18,6 +18,8 @@
 #include "mms_task_http.h"
 
 #include "mms_connection.h"
+#include "mms_resolver.h"
+#include "mms_route.h"
 #include "mms_settings.h"
 #include "mms_file_util.h"
 #include "mms_null_output_stream.h"
@@ -51,10 +53,13 @@ GLOG_MODULE_DEFINE2("mms-task-http", MMS_TASK_LOG);
 typedef GUri MmsHttpUri;
 typedef GSocketAddress MmsSocketAddress;
 
+#define SOUP_SESSION_REMOTE_CONNECTABLE "remote-connectable"
+
 #define mms_http_uri_new(uri) g_uri_parse(uri, SOUP_HTTP_URI_FLAGS, NULL)
 #define mms_http_uri_to_string(uri) g_uri_to_string(uri)
 #define mms_http_uri_get_host(uri) g_uri_get_host(uri)
-#define mms_http_uri_free(uri) g_uri_unref(uri)
+#define mms_http_uri_get_port(uri) g_uri_get_port(uri)
+static void mms_http_uri_free(GUri* uri) { if (uri) g_uri_unref(uri); }
 static GUri* mms_http_uri_set_host(GUri* uri, const gchar* host)
 {
     GUri* ret = g_uri_build(g_uri_get_flags(uri), g_uri_get_scheme(uri),
@@ -76,9 +81,10 @@ typedef SoupAddress MmsSocketAddress;
 
 #define mms_http_uri_new(uri) soup_uri_new(uri)
 #define mms_http_uri_to_string(uri) soup_uri_to_string(uri, FALSE)
-#define mms_http_uri_get_host(uri) ((uri)->host)
+#define mms_http_uri_get_host(uri) soup_uri_get_host(uri)
+#define mms_http_uri_get_port(uri) soup_uri_get_port(uri)
 #define mms_http_uri_set_host(uri,host) (soup_uri_set_host(uri,host), uri)
-#define mms_http_uri_free(uri) soup_uri_free(uri)
+static void mms_http_uri_free(SoupURI* uri) { if (uri) soup_uri_free(uri); }
 #define mms_socket_address_new_from_sockaddr(sa,len) \
     soup_address_new_from_sockaddr(sa,len)
 #define soup_message_get_request_headers(msg) ((msg)->request_headers)
@@ -113,10 +119,14 @@ enum mms_http_soup_message_signals {
 /* Transfer context */
 typedef struct mms_http_transfer {
     MMSConnection* connection;
+    MMSRoute* mmsc_route;
+    MMSRoute** dns_routes;
+    MmsHttpUri* proxy_uri;
     SoupSession* session;
     SoupMessage* message;
     GBytes* send_data;
     GOutputStream* receive_stream;
+    guint resolve_id;
     gsize bytes_sent;
     gsize bytes_received;
     gsize bytes_to_receive;
@@ -188,64 +198,10 @@ mms_http_set_proxy_uri(
 }
 
 static
-SoupSession*
-mms_http_create_session(
-    const MMSSettingsSimData* cfg,
+MmsHttpUri*
+mms_http_proxy_uri(
     MMSConnection* conn)
 {
-    SoupSession* session = NULL;
-
-    /* Determine address of the MMS interface */
-    if (conn->netif && conn->netif[0]) {
-        struct ifreq ifr;
-        int fd = socket(AF_INET, SOCK_DGRAM, 0);
-
-        if (fd >= 0) {
-            memset(&ifr, 0, sizeof(ifr));
-            strncpy(ifr.ifr_name, conn->netif, IFNAMSIZ-1);
-            if (ioctl(fd, SIOCGIFADDR, &ifr) >= 0) {
-                MmsSocketAddress* local_address =
-                    mms_socket_address_new_from_sockaddr(&ifr.ifr_addr,
-                        sizeof(ifr.ifr_addr));
-
-#  if GUTIL_LOG_DEBUG
-                char buf[128];
-                int af = ifr.ifr_addr.sa_family;
-
-                buf[0] = 0;
-                if (af == AF_INET) {
-                    struct sockaddr_in* addr = (void*)&ifr.ifr_addr;
-                    inet_ntop(af, &addr->sin_addr, buf, sizeof(buf));
-                } else if (af == AF_INET6) {
-                    struct sockaddr_in6* addr = (void*)&ifr.ifr_addr;
-                    inet_ntop(af, &addr->sin6_addr, buf, sizeof(buf));
-                } else {
-                    snprintf(buf, sizeof(buf), "<address family %d>", af);
-                }
-                buf[sizeof(buf)-1] = 0;
-                GDEBUG("MMS interface address %s", buf);
-#  endif /* GUTIL_LOG_DEBUG */
-
-                GASSERT(local_address);
-                session = soup_session_async_new_with_options(
-                    SOUP_SESSION_LOCAL_ADDRESS, local_address,
-                    NULL);
-                g_object_unref(local_address);
-            } else {
-                GERR("Failed to query IP address of %s: %s",
-                    conn->netif, strerror(errno));
-            }
-            close(fd);
-        }
-    } else {
-        GWARN("MMS interface is unknown");
-    }
-
-    if (!session) {
-        /* No local address so bind to any interface */
-        session = soup_session_async_new();
-    }
-
     if (conn->mmsproxy && conn->mmsproxy[0]) {
         MmsHttpUri* proxy_uri = mms_http_uri_parse(conn->mmsproxy);
 
@@ -296,15 +252,103 @@ mms_http_create_session(
                 }
                 g_strfreev(parts);
             }
-            mms_http_set_proxy_uri(session, proxy_uri);
-            mms_http_uri_free(proxy_uri);
+            return proxy_uri;
         }
+    }
+    return NULL;
+}
+
+static
+SoupSession*
+mms_http_create_session(
+    const MMSSettingsSimData* cfg,
+    MMSConnection* conn,
+#if SOUP_MAJOR_VERSION >= 3
+    GSocketAddress* remote_address,
+#endif
+    MmsHttpUri* proxy_uri)
+{
+    SoupSession* session = NULL;
+    MmsSocketAddress* local_address = NULL;
+
+    /* Determine address of the MMS interface */
+    if (conn->netif && conn->netif[0]) {
+        struct ifreq ifr;
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+        if (fd >= 0) {
+            memset(&ifr, 0, sizeof(ifr));
+            strncpy(ifr.ifr_name, conn->netif, IFNAMSIZ-1);
+            if (ioctl(fd, SIOCGIFADDR, &ifr) >= 0) {
+#if GUTIL_LOG_DEBUG
+                if (GLOG_ENABLED(GLOG_LEVEL_DEBUG)) {
+                    char buf[128];
+                    int af = ifr.ifr_addr.sa_family;
+
+                    buf[0] = 0;
+                    if (af == AF_INET) {
+                        struct sockaddr_in* addr = (void*)&ifr.ifr_addr;
+
+                        inet_ntop(af, &addr->sin_addr, buf, sizeof(buf));
+                    } else if (af == AF_INET6) {
+                        struct sockaddr_in6* addr = (void*)&ifr.ifr_addr;
+
+                        inet_ntop(af, &addr->sin6_addr, buf, sizeof(buf));
+                    } else {
+                        snprintf(buf, sizeof(buf), "<address family %d>", af);
+                    }
+                    buf[sizeof(buf)-1] = 0;
+                    GDEBUG("MMS interface address %s", buf);
+                }
+#endif /* GUTIL_LOG_DEBUG */
+                local_address = mms_socket_address_new_from_sockaddr
+                    (&ifr.ifr_addr, sizeof(ifr.ifr_addr));
+            } else {
+                GERR("Failed to query IP address of %s: %s",
+                    conn->netif, strerror(errno));
+            }
+            close(fd);
+        }
+    } else {
+        GWARN("MMS interface is unknown");
+    }
+
+    /*
+     * "local-address" and "remote-connectable" (libsoup 3.x) can only be
+     * set at contruction time.
+     */
+#if SOUP_MAJOR_VERSION >= 3
+    if (remote_address) {
+        if (local_address) {
+            session = soup_session_async_new_with_options(
+                SOUP_SESSION_LOCAL_ADDRESS, local_address,
+                SOUP_SESSION_REMOTE_CONNECTABLE, remote_address,
+                NULL);
+        } else {
+            session = soup_session_async_new_with_options(
+                SOUP_SESSION_REMOTE_CONNECTABLE, remote_address,
+                NULL);
+        }
+    } else
+#endif /* SOUP_MAJOR_VERSION >= 3 */
+    if (local_address) {
+        session = soup_session_async_new_with_options(
+            SOUP_SESSION_LOCAL_ADDRESS, local_address,
+            NULL);
+    } else {
+        /* No local address so bind to any interface */
+        session = soup_session_async_new();
+    }
+
+    if (proxy_uri) {
+        mms_http_set_proxy_uri(session, proxy_uri);
     }
 
     if (cfg && cfg->user_agent) {
         g_object_set(session, SOUP_SESSION_USER_AGENT, cfg->user_agent, NULL);
     }
 
+    gutil_object_unref(local_address);
     return session;
 }
 
@@ -323,7 +367,7 @@ mms_http_transfer_new(
     if (soup_uri) {
         MMSHttpTransfer* tx = g_new0(MMSHttpTransfer, 1);
 
-        tx->session = mms_http_create_session(cfg, connection);
+        tx->proxy_uri = mms_http_proxy_uri(connection);
         tx->message = soup_message_new_from_uri(method, soup_uri);
         tx->connection = mms_connection_ref(connection);
         if (send_data) tx->send_data = g_bytes_ref(send_data);
@@ -337,6 +381,7 @@ mms_http_transfer_new(
                 "Connection", "close");
         if (cfg->uaprof && cfg->uaprof[0]) {
             const char* uaprof_header = "x-wap-profile";
+
             GVERBOSE("%s %s", uaprof_header, cfg->uaprof);
             soup_message_headers_append
                 (soup_message_get_request_headers(tx->message),
@@ -353,10 +398,16 @@ mms_http_transfer_free(
     MMSHttpTransfer* tx)
 {
     if (tx) {
+        gutil_source_remove(tx->resolve_id);
+        mms_http_uri_free(tx->proxy_uri);
+        mms_route_unref(tx->mmsc_route);
+        mms_routes_free(tx->dns_routes);
         gutil_disconnect_handlers(tx->message, tx->msg_signal_id,
             G_N_ELEMENTS(tx->msg_signal_id));
-        soup_session_abort(tx->session);
-        g_object_unref(tx->session);
+        if (tx->session) {
+            soup_session_abort(tx->session);
+            g_object_unref(tx->session);
+        }
         g_object_unref(tx->message);
         mms_connection_unref(tx->connection);
         if (tx->send_data) g_bytes_unref(tx->send_data);
@@ -597,6 +648,59 @@ mms_task_http_io_finished(
     g_object_unref(self);
 }
 
+static
+void
+mms_task_http_send_receive(
+    MMSTaskHttp* self)
+{
+    MMSHttpTransfer* tx = self->priv->tx;
+    GOutputStream* null_stream = NULL;
+
+    soup_session_send_and_splice_async(tx->session, tx->message,
+        tx->receive_stream ? tx->receive_stream :
+        (null_stream = mms_null_output_stream_new()),
+        G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
+        G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
+        G_PRIORITY_DEFAULT, NULL,
+        mms_task_http_io_finished, g_object_ref(self));
+    gutil_object_unref(null_stream);
+}
+
+static
+void
+mms_task_http_resolved(
+    GInetAddress* ia,
+    gpointer user_data)
+{
+    MMSTaskHttp* self = THIS(user_data);
+    MMSHttpTransfer* tx = self->priv->tx;
+    MmsHttpUri* uri = soup_message_get_uri(tx->message);
+    GSocketAddress* sa = NULL;
+
+    tx->resolve_id = 0;
+    if (ia) {
+#if GUTIL_LOG_DEBUG
+        if (GLOG_ENABLED(GLOG_LEVEL_DEBUG)) {
+            char* str = g_inet_address_to_string(ia);
+
+            GDEBUG("Resolved %s -> %s", mms_http_uri_get_host(uri), str);
+            g_free(str);
+        }
+#endif /* GUTIL_LOG_DEBUG */
+        tx->mmsc_route = mms_route_new(tx->connection->netif, ia);
+        sa = g_inet_socket_address_new(ia, mms_http_uri_get_port(uri));
+    } else {
+        GWARN("Failed to resolve %s", mms_http_uri_get_host(uri));
+    }
+
+    mms_routes_free(tx->dns_routes);
+    tx->dns_routes = NULL;
+    tx->session = mms_http_create_session(mms_task_sim_settings(&self->task),
+        tx->connection, sa, tx->proxy_uri);
+    gutil_object_unref(sa);
+    mms_task_http_send_receive(self);
+}
+
 #else /* SOUP_MAJOR_VERSION < 3 */
 
 static
@@ -731,9 +835,10 @@ mms_task_http_start(
 
         /* Set up the transfer */
         const char* uri = priv->uri ? priv->uri : connection->mmsc;
+        const MMSSettingsSimData* cfg = mms_task_sim_settings(&self->task);
 
-        priv->tx = mms_http_transfer_new(mms_task_sim_settings(&self->task),
-            connection, priv->send_path ? SOUP_METHOD_POST : SOUP_METHOD_GET,
+        priv->tx = mms_http_transfer_new(cfg, connection,
+            priv->send_path ? SOUP_METHOD_POST : SOUP_METHOD_GET,
             uri, send_data, receive_stream);
         if (priv->tx) {
             MMSHttpTransfer* tx = priv->tx;
@@ -809,22 +914,31 @@ mms_task_http_start(
             mms_task_http_set_state(self, MMS_HTTP_ACTIVE, 0);
 
 #if SOUP_MAJOR_VERSION >= 3
-            if (!receive_stream) {
-                receive_stream = mms_null_output_stream_new();
-            }
-            soup_session_send_and_splice_async(tx->session,
-                msg, receive_stream,
-                G_OUTPUT_STREAM_SPLICE_CLOSE_SOURCE |
-                G_OUTPUT_STREAM_SPLICE_CLOSE_TARGET,
-                G_PRIORITY_DEFAULT, NULL,
-                mms_task_http_io_finished, g_object_ref(self));
+            if (!tx->proxy_uri && connection->dns && connection->dns[0]) {
+                const char* host =
+                    mms_http_uri_get_host(soup_message_get_uri(tx->message));
 
+                /* Resolve the address first */
+                GDEBUG("Resolving %s", host);
+                tx->dns_routes = mms_routes_new(connection->netif,
+                    connection->dns);
+                tx->resolve_id = mms_resolver_resolve(host,
+                    connection->dns, mms_task_http_resolved, self);
+            }
+            /* The host can be resolved synchronously */
+            if (!tx->resolve_id && !tx->session) {
+                tx->session = mms_http_create_session(cfg, connection, NULL,
+                    tx->proxy_uri);
+                mms_task_http_send_receive(self);
+            }
 #else  /* SOUP_MAJOR_VERSION < 3 */
             /* Soup message queue will unref the message when it's finished
              * with it, so we need to add one more reference if we need to
              * keep the message pointer too. */
-            g_object_ref(msg);
-            soup_session_queue_message(tx->session, msg,
+            g_object_ref(tx->message);
+            tx->session = mms_http_create_session(cfg, connection,
+                tx->proxy_uri);
+            soup_session_queue_message(tx->session, tx->message,
                 mms_task_http_io_finished, g_object_ref(self));
 #endif /* SOUP_MAJOR_VERSION < 3 */
             ok = TRUE;
@@ -946,6 +1060,9 @@ mms_task_http_class_init(
     GObjectClass* object_class = G_OBJECT_CLASS(klass);
     MMSTaskClass* task_class = &klass->task;
 
+#if SOUP_MAJOR_VERSION >= 3
+    mms_resolver_init();
+#endif
     g_type_class_add_private(klass, sizeof(MMSTaskHttpPriv));
     task_class->fn_run = mms_task_http_run;
     task_class->fn_transmit = mms_task_http_transmit;

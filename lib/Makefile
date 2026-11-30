@@ -12,7 +12,7 @@ include Config.mak
 # Required packages
 #
 
-PKGS = $(GMIME_PKG) $(LIBSOUP_PKG) $(RESIZE_PKG) libglibutil libwspcodec glib-2.0 gio-unix-2.0
+PKGS = $(GMIME_PKG) $(LIBSOUP_PKG) $(RESOLVER_PKG) $(RESIZE_PKG) libglibutil libwspcodec glib-2.0 gio-unix-2.0
 
 #
 # Default target
@@ -39,6 +39,7 @@ SRC = \
   mms_lib_util.c \
   mms_message.c \
   mms_null_output_stream.c \
+  mms_route.c \
   mms_settings.c \
   mms_task_ack.c \
   mms_task.c \
@@ -53,6 +54,12 @@ SRC = \
   mms_task_send.c \
   mms_transfer_list.c \
   mms_util.c
+
+
+ifneq ($(RESOLVER_PKG),)
+SRC += \
+  mms_resolver.c
+endif
 
 ifeq ($(MMS_RESIZE),Qt)
 SRC_CPP += mms_attachment_qt.cpp

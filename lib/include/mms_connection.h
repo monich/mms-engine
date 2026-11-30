@@ -43,6 +43,7 @@ struct mms_connection {
     const char* mmsc;
     const char* mmsproxy;
     const char* netif;
+    const char* const* dns;
     MMS_CONNECTION_TYPE type;
     MMS_CONNECTION_STATE state;
 };

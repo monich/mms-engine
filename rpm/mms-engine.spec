@@ -9,7 +9,7 @@ Source0:  %{name}-%{version}.tar.bz2
 %define libwspcodec_version 2.2.3
 %define libgofono_version 2.0.0
 %define libgofonoext_version 1.0.4
-%define libglibutil_version 1.0.71
+%define libglibutil_version 1.0.78
 %define libdbusaccess_version 1.0.10
 %define libdbuslog_version 1.0.19
 
@@ -29,6 +29,7 @@ Source0:  %{name}-%{version}.tar.bz2
 %define glib_version 2.70
 Requires: libsoup3 >= %{libsoup_version}
 BuildRequires: pkgconfig(libsoup-3.0) >= %{libsoup_version}
+BuildRequires: pkgconfig(libcares)
 %else
 %define libsoup 2
 %define libsoup_version 2.38
@@ -143,6 +144,7 @@ install -m 755 tools/mms-send/build/release/mms-send %{buildroot}%{_bindir}
 
 %post
 glib-compile-schemas %{glibschemas}
+setcap cap_net_admin+ep %{_sbindir}/%{exe}
 
 %postun
 glib-compile-schemas %{glibschemas}

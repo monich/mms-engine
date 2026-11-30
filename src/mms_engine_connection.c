@@ -23,6 +23,7 @@
 #include <gofono_connmgr.h>
 #include <gofono_connctx.h>
 #include <gutil_log.h>
+#include <gutil_strv.h>
 
 enum mm_handler_id {
     MM_HANDLER_VALID,
@@ -40,6 +41,7 @@ enum context_handler_id {
     CONTEXT_HANDLER_VALID,
     CONTEXT_HANDLER_ACTIVE,
     CONTEXT_HANDLER_INTERFACE,
+    CONTEXT_HANDLER_SETTINGS,
     CONTEXT_HANDLER_MMS_PROXY,
     CONTEXT_HANDLER_MMS_CENTER,
     CONTEXT_HANDLER_ACTIVATE_FAILED,
@@ -57,6 +59,7 @@ typedef struct mms_engine_connection {
     gulong connmgr_handler_id[CONNMGR_HANDLER_COUNT];
     char* imsi;
     char* path;
+    char** dns;
 } MMSEngineConnection;
 
 #define PARENT_CLASS mms_engine_connection_parent_class
@@ -214,6 +217,30 @@ mms_engine_connection_interface_changed(
 
 static
 void
+mms_engine_connection_update_dns(
+    MMSEngineConnection* self)
+{
+    const OfonoConnCtxSettings* settings = self->context->settings;
+
+    if (settings && settings->dns && settings->dns[0]) {
+        self->dns = g_strdupv((char**)settings->dns);
+    } else {
+        self->dns = NULL;
+    }
+    self->connection.dns = (const char* const*)self->dns;
+}
+
+static
+void
+mms_engine_connection_settings_changed(
+    OfonoConnCtx* context,
+    void* arg)
+{
+    mms_engine_connection_update_dns(THIS(arg));
+}
+
+static
+void
 mms_engine_connection_mms_proxy_changed(
     OfonoConnCtx* context,
     void* arg)
@@ -322,6 +349,7 @@ mms_engine_connection_setup_context(
         conn->netif = context->ifname;
         GDEBUG("Interface: %s", conn->netif);
     }
+    mms_engine_connection_update_dns(self);
 
     /* Track context property changes */
     self->context_handler_id[CONTEXT_HANDLER_ACTIVE] =
@@ -330,6 +358,9 @@ mms_engine_connection_setup_context(
     self->context_handler_id[CONTEXT_HANDLER_INTERFACE] =
         ofono_connctx_add_interface_changed_handler(context,
         mms_engine_connection_interface_changed, self);
+    self->context_handler_id[CONTEXT_HANDLER_SETTINGS] =
+        ofono_connctx_add_settings_changed_handler(context,
+        mms_engine_connection_settings_changed, self);
     self->context_handler_id[CONTEXT_HANDLER_MMS_PROXY] =
         ofono_connctx_add_mms_proxy_changed_handler(context,
         mms_engine_connection_mms_proxy_changed, self);
@@ -604,6 +635,7 @@ mms_engine_connection_finalize(
     mms_connman_unref(self->cm);
     g_free(self->imsi);
     g_free(self->path);
+    g_strfreev(self->dns);
     G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
 }
 
