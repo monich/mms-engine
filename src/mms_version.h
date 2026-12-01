@@ -16,7 +16,7 @@
 #define MMS_VERSION_H
 
 #ifndef MMS_ENGINE_VERSION
-#  define MMS_ENGINE_VERSION 1.0.82
+#  define MMS_ENGINE_VERSION 1.1.0
 #endif
 
 #define MMS_VERSION_STRING__(x) #x
