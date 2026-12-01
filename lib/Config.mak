@@ -8,6 +8,7 @@ LIBSOUP ?= $(shell echo `if pkg-config --exists libsoup-3.0 ; then echo 3; else 
 
 ifeq ($(LIBSOUP),3)
 LIBSOUP_PKG ?= libsoup-3.0
+RESOLVER_PKG = libcares
 MIN_GLIB_VERSION ?= GLIB_VERSION_2_70
 else
 LIBSOUP_PKG ?= libsoup-2.4

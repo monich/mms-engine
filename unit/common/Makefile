@@ -26,7 +26,7 @@ include $(LIB_DIR)/Config.mak
 #
 
 PKGS += $(GMIME_PKG) $(LIBSOUP_PKG) glib-2.0 libglibutil
-LIB_PKGS += $(PKGS) libwspcodec $(RESIZE_PKG)
+LIB_PKGS += $(PKGS) $(RESOLVER_PKG) $(RESIZE_PKG) libwspcodec
 
 #
 # Default target
