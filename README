@@ -1,13 +1,11 @@
-MMS engine.
+Sailfish OS MMS engine
+======================
 
-Copyright (C) 2013-2021 Jolla Ltd.
-Copyright (C) 2010-2011 Intel Corporation.
+Handles encoding, decoding, sending and receiving of MMS messages.
+Requires Sailfish OS fork of ofono to actually work.
 
-This program is free software; you can redistribute it and/or modify
-it under the terms of the GNU General Public License version 2 as
-published by the Free Software Foundation.
+Doesn't store any messages itself. Instead, it relies on the external
+service (handler) to store the messages.
 
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU General Public License for more details.
+Auto-started on demand via D-Bus. Doesn't consume any run time resources
+until it's really needed, quits after the inactivity timeout expires.
