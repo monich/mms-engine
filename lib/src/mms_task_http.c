@@ -18,13 +18,14 @@
 #include "mms_task_http.h"
 
 #include "mms_connection.h"
+#include "mms_file_util.h"
+#include "mms_lib_log.h"
+#include "mms_mtu.h"
+#include "mms_null_output_stream.h"
 #include "mms_resolver.h"
 #include "mms_route.h"
 #include "mms_settings.h"
-#include "mms_file_util.h"
-#include "mms_null_output_stream.h"
 #include "mms_transfer_list.h"
-#include "mms_lib_log.h"
 
 #include <gutil_log.h>
 #include <gutil_misc.h>
@@ -37,6 +38,8 @@
 #include <gio/gunixoutputstream.h>
 
 GLOG_MODULE_DEFINE2("mms-task-http", MMS_TASK_LOG);
+
+#define MAX_MMS_MTU 1280
 
 /* Appeared in libsoup somewhere between 2.41.5 and 2.41.90 */
 #ifndef SOUP_SESSION_LOCAL_ADDRESS
@@ -121,6 +124,7 @@ typedef struct mms_http_transfer {
     MMSConnection* connection;
     MMSRoute* mmsc_route;
     MMSRoute** dns_routes;
+    MMSMtu* mtu_limit;
     MmsHttpUri* proxy_uri;
     SoupSession* session;
     SoupMessage* message;
@@ -368,6 +372,7 @@ mms_http_transfer_new(
         MMSHttpTransfer* tx = g_new0(MMSHttpTransfer, 1);
 
         tx->proxy_uri = mms_http_proxy_uri(connection);
+        tx->mtu_limit = mms_mtu_new(connection->netif, MAX_MMS_MTU);
         tx->message = soup_message_new_from_uri(method, soup_uri);
         tx->connection = mms_connection_ref(connection);
         if (send_data) tx->send_data = g_bytes_ref(send_data);
@@ -402,6 +407,7 @@ mms_http_transfer_free(
         mms_http_uri_free(tx->proxy_uri);
         mms_route_unref(tx->mmsc_route);
         mms_routes_free(tx->dns_routes);
+        mms_mtu_free(tx->mtu_limit);
         gutil_disconnect_handlers(tx->message, tx->msg_signal_id,
             G_N_ELEMENTS(tx->msg_signal_id));
         if (tx->session) {

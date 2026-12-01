@@ -38,6 +38,7 @@ SRC = \
   mms_handler.c \
   mms_lib_util.c \
   mms_message.c \
+  mms_mtu.c \
   mms_null_output_stream.c \
   mms_route.c \
   mms_settings.c \

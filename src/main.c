@@ -632,7 +632,6 @@ int main(int argc, char* argv[])
     MMSConfig* config = &opt.global.config;
     MMSSettingsSimData* settings = &opt.settings.data;
 
-    gofono_log.name = "mms-ofono";
     gutil_log_default.name = MMS_APP_LOG_PREFIX;
     gutil_log_timestamp = TRUE;
     memset(&opt, 0, sizeof(opt));
