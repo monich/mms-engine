@@ -222,6 +222,7 @@ mms_engine_connection_update_dns(
 {
     const OfonoConnCtxSettings* settings = self->context->settings;
 
+    g_strfreev(self->dns);
     if (settings && settings->dns && settings->dns[0]) {
         self->dns = g_strdupv((char**)settings->dns);
     } else {
