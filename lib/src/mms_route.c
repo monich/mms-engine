@@ -267,6 +267,8 @@ mms_routes_new(
         }
 
         if (routes) {
+            /* mms_routes_free() expects a NULL-terminated array */
+            g_ptr_array_add(routes, NULL);
             return (MMSRoute**) g_ptr_array_free(routes, FALSE);
         }
     }
