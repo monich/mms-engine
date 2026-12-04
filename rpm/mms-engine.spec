@@ -1,6 +1,6 @@
 Name:     mms-engine
 Summary:  MMS engine
-Version:  1.1.2
+Version:  1.1.3
 Release:  1
 License:  GPLv2
 URL:      https://github.com/sailfishos/mms-engine
