@@ -166,6 +166,8 @@ mms_resolver_finalize(
 {
     MMSResolverSource* res = mms_resolver_cast(source);
 
+    /* ares_destroy() completes pending queries with ARES_EDESTRUCTION */
+    res->user_cb = NULL;
     if (res->channel) {
         ares_destroy(res->channel);
     }
