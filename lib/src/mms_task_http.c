@@ -122,6 +122,7 @@ enum mms_http_soup_message_signals {
 /* Transfer context */
 typedef struct mms_http_transfer {
     MMSConnection* connection;
+    MMSRoute* proxy_route;
     MMSRoute* mmsc_route;
     MMSRoute** dns_routes;
     MMSMtu* mtu_limit;
@@ -405,6 +406,7 @@ mms_http_transfer_free(
     if (tx) {
         gutil_source_remove(tx->resolve_id);
         mms_http_uri_free(tx->proxy_uri);
+        mms_route_unref(tx->proxy_route);
         mms_route_unref(tx->mmsc_route);
         mms_routes_free(tx->dns_routes);
         mms_mtu_free(tx->mtu_limit);
@@ -918,6 +920,16 @@ mms_task_http_start(
 #endif /* GUTIL_LOG_DEBUG */
 
             mms_task_http_set_state(self, MMS_HTTP_ACTIVE, 0);
+
+            if (tx->proxy_uri) {
+                /*
+                 * Assume that the host part of the proxy uri is an IP address.
+                 * If it's not, then we'd have to resolve it first, but so far
+                 * it's never been needed in practice.
+                 */
+                tx->proxy_route = mms_route_new2(connection->netif,
+                    mms_http_uri_get_host(tx->proxy_uri));
+            }
 
 #if SOUP_MAJOR_VERSION >= 3
             if (!tx->proxy_uri && connection->dns && connection->dns[0]) {
