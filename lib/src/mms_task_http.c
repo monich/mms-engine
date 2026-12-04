@@ -635,14 +635,17 @@ mms_task_http_io_finished(
     SoupSession* session = SOUP_SESSION(object);
     MMSTaskHttp* self = THIS(user_data);
     MMSTaskHttpPriv* priv = self->priv;
+    MMSHttpTransfer* tx = priv->tx;
     GError* error = NULL;
 
     soup_session_send_and_splice_finish(session, res, &error);
-    if (priv->tx && priv->tx->session == session) {
-        SoupMessage* msg = priv->tx->message;
+    if (tx && tx->session == session) {
+        SoupMessage* msg = tx->message;
 
         if (error) {
             GERR("%s", GERRMSG(error));
+            GDEBUG("%" G_GSIZE_FORMAT " bytes sent, %" G_GSIZE_FORMAT
+                " bytes received", tx->bytes_sent, tx->bytes_received);
             g_error_free(error);
             mms_task_http_finished(self, SOUP_STATUS_NONE, NULL, NULL);
         } else {
