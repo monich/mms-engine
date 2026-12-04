@@ -538,6 +538,8 @@ mms_task_http_finished(
     }
 #endif /* GUTIL_LOG_DEBUG */
 
+    mms_task_http_finish_transfer(self);
+
     /* Will retry if this was an I/O error, otherwise we consider
      * it a permanent failure */
     if (SOUP_STATUS_IS_TRANSPORT_ERROR(http_status)) {
